@@ -14,7 +14,8 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from .oauth import FEED_KEY, ISSUER, ORIGIN, READ, RESOURCE, SCOPES, Grants
+from . import account_feed
+from .oauth import digest, ISSUER, ORIGIN, READ, RESOURCE, SCOPES, Grants
 from .server import FEED_URL
 
 COOKIE = "__Host-astra-mcp-consent"
@@ -58,20 +59,13 @@ def routes(grants: Grants, transport):
 
     async def consent(request: Request):
         pending = grants.unpack("consent", request.cookies.get(COOKIE), 600)
-        if not pending:
+        if not pending or not pending.get("verifier"):
             return HTMLResponse("This authorization expired. Reconnect Astra in ChatGPT.", 400, BROWSER_HEADERS)
         if request.method == "GET":
-            return HTMLResponse(f"""<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect ChatGPT to Astra</title>
-<main><h1>Connect ChatGPT to Astra</h1>
-<p>Allow ChatGPT to search stored hiring posts and read their text, authors and links.
-This connection can keep reading until you revoke its feed key.</p>
-<form method="post" action="/mcp-oauth/consent"><input type="hidden" name="csrf" value="{pending['csrf']}">
-<label>Astra read-only feed key <input name="key" type="password" autocomplete="off" maxlength="54"></label>
-<button name="decision" value="allow">Allow feed access</button>
-<button name="decision" value="deny">Cancel</button></form>
-<p>You can create or revoke a dedicated key in <a href="/admin/api-keys" target="_blank" rel="noreferrer">Astra API keys</a>.</p></main></html>""",
-                                headers=BROWSER_HEADERS)
+            if "application/json" in request.headers.get("accept", ""):
+                return JSONResponse({"csrf": pending["csrf"], "challenge": digest(pending["verifier"])},
+                                    headers=BROWSER_HEADERS)
+            return RedirectResponse(ORIGIN + "/connect/chatgpt", 303, BROWSER_HEADERS)
         form = await request.form()
         csrf = str(form.get("csrf", ""))
         if request.headers.get("origin") != ORIGIN or not csrf.isascii() or not hmac.compare_digest(csrf, pending["csrf"]):
@@ -79,17 +73,14 @@ This connection can keep reading until you revoke its feed key.</p>
         if form.get("decision") == "deny":
             outcome = {"error": "access_denied"}
         elif form.get("decision") == "allow":
-            key = str(form.get("key", "")).strip()
-            if not FEED_KEY.fullmatch(key):
-                return HTMLResponse("Enter a read-only Astra feed key. Go back to retry.", 400, BROWSER_HEADERS)
-            async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=10,
-                                         headers={"Authorization": f"Bearer {key}"}) as feed:
-                status = await feed_status(feed)
-            if status in (401, 403):
-                return HTMLResponse("Astra declined this feed key. Go back to retry.", 401, BROWSER_HEADERS)
-            if status != 200:
-                return HTMLResponse("The Astra feed is temporarily unavailable.", 503, BROWSER_HEADERS)
-            outcome = {"code": grants.approve(pending, key)}
+            ticket = str(form.get("ticket", ""))
+            if not account_feed.TICKET.fullmatch(ticket):
+                return HTMLResponse("Sign in to Astra and approve the connection.", 400, BROWSER_HEADERS)
+            owner = await account_feed.account_request(transport, "POST", "/exchange", ticket,
+                                                       json={"verifier": pending["verifier"]})
+            if not owner or not account_feed.CREDENTIAL.fullmatch(str(owner.get("credential", ""))):
+                return HTMLResponse("Approval expired. Reconnect Astra from ChatGPT.", 401, BROWSER_HEADERS)
+            outcome = {"code": grants.approve(pending, owner["credential"], owner["account_id"])}
         else:
             return HTMLResponse("Choose Allow or Cancel.", 400, BROWSER_HEADERS)
         target = construct_redirect_uri(pending["redirect"], state=pending["state"], iss=ISSUER, **outcome)

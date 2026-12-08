@@ -1,7 +1,9 @@
 import base64
 import hashlib
+import json
 import re
 import secrets
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,8 +11,9 @@ from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 import httpx
+from mcp.shared.auth import OAuthClientInformationFull
 
-from astra_mcp.oauth import CHATGPT_CLIENT, ISSUER, ORIGIN, READ, RESOURCE
+from astra_mcp.oauth import Grants, CHATGPT_CLIENT, ISSUER, ORIGIN, READ, RESOURCE
 from astra_mcp.remote import create_app
 from test_server import POST
 
@@ -22,13 +25,27 @@ class ChatGPTOAuth(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
-        self.key = "astra_feed_" + secrets.token_urlsafe(32)
+        self.key = "astra_mcp_" + secrets.token_urlsafe(32)
+        self.account_id = secrets.token_hex(16)
+        self.tickets = {}
         self.calls = []
         self.valid = True
 
         def feed(request):
+            credential = request.headers["authorization"][7:]
+            if request.url.path.endswith("/exchange"):
+                expected = self.tickets.pop(credential, None)
+                verifier = json.loads(request.content)["verifier"]
+                if self.valid and expected == hashlib.sha256(verifier.encode()).hexdigest():
+                    return httpx.Response(200, json={"account_id": self.account_id, "credential": self.key})
+                return httpx.Response(401)
             self.calls.append(request.headers["authorization"])
-            if self.valid and request.headers["authorization"] == "Bearer " + self.key:
+            if self.valid and credential == self.key:
+                if request.url.path.endswith("/access"):
+                    if request.method == "DELETE":
+                        self.valid = False
+                        return httpx.Response(204)
+                    return httpx.Response(200, json={"account_id": self.account_id})
                 return httpx.Response(200, json={"posts": [POST], "next_cursor": None})
             return httpx.Response(401)
 
@@ -51,14 +68,38 @@ class ChatGPTOAuth(unittest.IsolatedAsyncioTestCase):
                              redirect_uri=CALLBACK, code_verifier=verifier)
 
     async def consent_form(self):
-        page = await self.web.get("/mcp-oauth/authorize", params=self.params, follow_redirects=True)
-        self.assertEqual(page.status_code, 200, page.text)
-        self.assertEqual(str(page.url), ISSUER + "/consent")
-        return re.search(r'name="csrf" value="([^"]+)"', page.text)[1]
+        start = await self.web.get("/mcp-oauth/authorize", params=self.params)
+        self.assertEqual(start.headers["location"], ISSUER + "/consent")
+        page = await self.web.get(ISSUER + "/consent")
+        self.assertEqual(page.headers["location"], ORIGIN + "/connect/chatgpt")
+        details = (await self.web.get(ISSUER + "/consent", headers={"Accept":"application/json"})).json()
+        self.challenge = details["challenge"]
+        return details["csrf"]
 
     async def consent(self, csrf, decision="allow"):
-        return await self.web.post("/mcp-oauth/consent", data={"csrf": csrf, "decision": decision, "key": self.key},
+        ticket = "astra_ticket_" + secrets.token_urlsafe(32)
+        self.tickets[ticket] = self.challenge
+        return await self.web.post("/mcp-oauth/consent", data={"csrf": csrf, "decision": decision, "ticket": ticket},
                                    headers={"Origin": ORIGIN})
+
+    async def test_old_grants_and_raw_feed_keys_cannot_authorize_accounts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            with sqlite3.connect(path / "oauth.sqlite") as db:
+                db.execute("CREATE TABLE grants(id TEXT PRIMARY KEY,client TEXT,feed_key BLOB, refresh_hash TEXT,expires INTEGER)")
+                db.execute("INSERT INTO grants VALUES('old','client',X'01','hash',9999999999)")
+            migrated = Grants(path, self.feed)
+            legacy = migrated.seal("access", client="client", grant="old", scopes=[READ], exp=9999999999)
+            self.assertIsNone(migrated.access(legacy))
+            refresh = migrated.seal("refresh", client="client", grant="old", scopes=[READ], exp=9999999999)
+            client = OAuthClientInformationFull(client_id="client", redirect_uris=[CALLBACK])
+            self.assertIsNone(await migrated.load_refresh_token(client, refresh))
+            with sqlite3.connect(path / "oauth.sqlite") as db:
+                self.assertEqual(len(db.execute("PRAGMA table_info(grants)").fetchall()), 5)
+        csrf = await self.consent_form()
+        response = await self.web.post("/mcp-oauth/consent", data={"csrf":csrf, "decision":"allow",
+                                       "key":"astra_feed_" + "A"*43}, headers={"Origin":ORIGIN})
+        self.assertEqual(response.status_code, 400)
 
     async def test_discovery_from_chatgpt_web_and_root_fallbacks(self):
         origin = "https://chatgpt.com"
@@ -132,9 +173,10 @@ class ChatGPTOAuth(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.json()["result"]["structuredContent"]["posts"][0]["id"], POST["id"])
                 self.valid = False
                 self.assertEqual((await rpc("tools/list")).status_code, 401)
-                self.valid = True
                 refresh = dict(self.credentials, grant_type="refresh_token", resource=RESOURCE,
                                refresh_token=token.json()["refresh_token"])
+                self.assertEqual((await self.web.post(metadata["token_endpoint"], data=refresh)).json()["error"], "invalid_grant")
+                self.valid = True
                 rotated = await self.web.post(metadata["token_endpoint"], data=refresh)
                 self.assertEqual(rotated.status_code, 200)
                 chat.headers["Authorization"] = "Bearer " + rotated.json()["access_token"]
