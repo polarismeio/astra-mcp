@@ -60,6 +60,34 @@ class ChatGPTOAuth(unittest.IsolatedAsyncioTestCase):
         return await self.web.post("/mcp-oauth/consent", data={"csrf": csrf, "decision": decision, "key": self.key},
                                    headers={"Origin": ORIGIN})
 
+    async def test_discovery_from_chatgpt_web_and_root_fallbacks(self):
+        origin = "https://chatgpt.com"
+        preflight = await self.web.options("/mcp", headers={
+            "Origin": origin, "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,mcp-protocol-version",
+        })
+        self.assertEqual(preflight.status_code, 200)
+        self.assertEqual(preflight.headers["access-control-allow-origin"], origin)
+        probe = await self.web.post("/mcp", json={}, headers={"Origin": origin})
+        self.assertEqual(probe.status_code, 401)
+        self.assertEqual(probe.headers["access-control-allow-origin"], origin)
+        self.assertIn("www-authenticate", probe.headers["access-control-expose-headers"].lower())
+        untrusted = await self.web.post("/mcp", json={}, headers={"Origin": "https://unrelated.invalid"})
+        self.assertNotIn("access-control-allow-origin", untrusted.headers)
+        for root, variants in (
+            ("/.well-known/oauth-protected-resource", ["/.well-known/oauth-protected-resource/mcp"]),
+            ("/.well-known/oauth-authorization-server", ["/.well-known/oauth-authorization-server/mcp-oauth",
+                                                         "/mcp-oauth/.well-known/oauth-authorization-server"]),
+        ):
+            fallback = await self.web.get(root, headers={"Origin": origin})
+            self.assertEqual(fallback.status_code, 200)
+            self.assertEqual(fallback.headers["access-control-allow-origin"], "*")
+            for path in variants:
+                canonical = await self.web.get(path, headers={"Origin": origin})
+                self.assertEqual(canonical.json(), fallback.json())
+                self.assertEqual(canonical.headers["access-control-allow-origin"], "*")
+        self.assertEqual(self.calls, [])
+
     async def test_discovery_consent_feed_and_rotation(self):
         async with self.app.router.lifespan_context(self.app):
             challenge = await self.web.post("/mcp", json={})

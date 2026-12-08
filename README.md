@@ -10,6 +10,18 @@ On Astra’s authorization page, enter a dedicated read-only key from the Astra 
 
 ChatGPT receives OAuth tokens scoped to `feed:read`. Astra retains the underlying feed key encrypted in the connector’s private state directory. Access tokens last one hour. A refresh rotates the refresh token and renews the 30-day grant. Revoking the dedicated key in Astra blocks further reads. [Astra API keys](https://134.209.211.194/admin/api-keys)
 
+If the setup dialog offers manual OAuth settings, use these values.
+
+| Setting | Value |
+| --- | --- |
+| MCP server URL and resource | `https://134.209.211.194/mcp` |
+| Authorization server (issuer) | `https://134.209.211.194/mcp-oauth` |
+| Authorization URL | `https://134.209.211.194/mcp-oauth/authorize` |
+| Token URL | `https://134.209.211.194/mcp-oauth/token` |
+| Scope | `feed:read` |
+| ChatGPT published client ID (CIMD) | `https://chatgpt.com/oauth/client.json` |
+| Client secret (CIMD) | Leave blank |
+
 ## Claude custom web connector
 
 Open **Customize → Connectors → Add custom connector** in Claude. Enter **Astra hiring feed** as the name and `https://134.209.211.194/mcp` as the server URL. Select **API key**, choose **Authorization: Bearer**, and paste a read-only key from Astra's API keys page. Claude adds the bearer prefix. If your interface shows **Request headers**, use the same bearer credential there. [Claude custom connector setup](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)

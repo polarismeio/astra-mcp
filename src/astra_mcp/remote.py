@@ -5,6 +5,7 @@ from pathlib import Path
 import httpx
 from mcp.server.transport_security import RequestBodyLimitMiddleware, TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -15,6 +16,7 @@ from .oauth_http import feed_status, routes
 from .server import FEED_URL, create_server
 
 FEED_HOST = httpx.URL(FEED_URL).host
+WEB_CLIENTS = ["https://chatgpt.com", "https://claude.ai"]
 
 
 class FeedKeyAuth:
@@ -22,11 +24,21 @@ class FeedKeyAuth:
         self.app = app
         self.grants = grants
         self.transport = transport
+        self.browser_mcp = CORSMiddleware(
+            self.authenticated_request, allow_origins=WEB_CLIENTS,
+            allow_methods=["GET", "HEAD", "POST", "DELETE"],
+            allow_headers=["Authorization", "Content-Type", "MCP-Protocol-Version", "Mcp-Session-Id",
+                           "Mcp-Method", "Mcp-Name", "Last-Event-ID"],
+            expose_headers=["WWW-Authenticate", "Mcp-Session-Id", "MCP-Protocol-Version"],
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["path"] != "/mcp":
             await self.app(scope, receive, send)
             return
+        await self.browser_mcp(scope, receive, send)
+
+    async def authenticated_request(self, scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope)
         headers = request.headers.getlist("authorization")
         scheme, _, token = headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
@@ -63,7 +75,7 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None, state_dir: Pat
     directory = state_dir or Path(os.environ.get("ASTRA_MCP_STATE_DIR", Path.home() / ".local/state/astra-mcp"))
     grants = Grants(directory)
     security = TransportSecuritySettings(allowed_hosts=[FEED_HOST, f"{FEED_HOST}:443"],
-                                         allowed_origins=[ORIGIN, "https://chatgpt.com", "https://claude.ai"])
+                                         allowed_origins=[ORIGIN, *WEB_CLIENTS])
     app = create_server().streamable_http_app(stateless_http=True, json_response=True,
                                               transport_security=security, max_request_body_size=65_536)
     app.router.routes.extend(routes(grants, transport))
