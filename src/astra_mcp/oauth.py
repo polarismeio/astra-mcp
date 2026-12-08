@@ -20,6 +20,7 @@ from mcp.server.auth.provider import (
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
+from . import account_feed
 from .server import FEED_URL
 
 ORIGIN = FEED_URL.split("/api/")[0]
@@ -55,8 +56,21 @@ def open_cipher(directory: Path) -> Fernet:
     return Fernet(key_path.read_bytes())
 
 
+class GrantCode(AuthorizationCode):
+    grant_id: str
+
+
+class GrantRefresh(RefreshToken):
+    grant_id: str
+
+
+class GrantAccess(AccessToken):
+    grant_id: str
+
+
 class Grants:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, transport=None):
+        self.transport = transport
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.cipher = open_cipher(directory)
         self.database = directory / "oauth.sqlite"
@@ -65,11 +79,11 @@ class Grants:
         with self.connection() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, metadata BLOB NOT NULL);
-                CREATE TABLE IF NOT EXISTS grants (
+                CREATE TABLE IF NOT EXISTS account_grants (
                     id TEXT PRIMARY KEY, client TEXT NOT NULL, feed_key BLOB NOT NULL,
-                    refresh_hash TEXT, expires INTEGER NOT NULL
+                    refresh_hash TEXT, expires INTEGER NOT NULL, account_id TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS grant_expiry ON grants(expires);
+                CREATE INDEX IF NOT EXISTS account_grant_expiry ON account_grants(expires);
             """)
 
     @contextmanager
@@ -161,68 +175,75 @@ class Grants:
             raise AuthorizeError("invalid_request", "OAuth state is too long.")
         pending = self.seal("consent", client=client.client_id, scopes=scopes, challenge=params.code_challenge,
                             redirect=str(params.redirect_uri), explicit=params.redirect_uri_provided_explicitly,
-                            state=params.state, csrf=secrets.token_urlsafe(24))
+                            state=params.state, csrf=secrets.token_urlsafe(24), verifier=secrets.token_hex(32))
         # The HTTP handler moves this opaque handle into a secure first-party cookie.
         return ISSUER + "/consent#" + pending
 
-    def approve(self, pending, key):
+    def approve(self, pending, key, account_id):
         grant = secrets.token_urlsafe(32)
         now = int(time.time())
         with self.connection() as db:
-            db.execute("DELETE FROM grants WHERE expires <= ?", (now,))
-            db.execute("INSERT INTO grants VALUES (?,?,?,?,?)", (grant, pending["client"],
-                       self.cipher.encrypt(key.encode()), None, now + 300))
-        return self.seal("code", grant=grant, client=pending["client"], scopes=pending["scopes"],
+            db.execute("DELETE FROM account_grants WHERE expires <= ?", (now,))
+            db.execute("""INSERT INTO account_grants(id,client,feed_key,expires,account_id)
+                          VALUES (?,?,?,?,?)""", (grant, pending["client"], self.cipher.encrypt(key.encode()),
+                          now + 300, account_id))
+        return self.seal("code", grant=grant, sub=account_id, client=pending["client"], scopes=pending["scopes"],
                          redirect=pending["redirect"], explicit=pending["explicit"], challenge=pending["challenge"], exp=now+300)
 
     async def load_authorization_code(self, client, authorization_code):
         fields = self.unpack("code", authorization_code, 300)
-        if fields and fields["client"] == client.client_id:
-            return AuthorizationCode(code=authorization_code, scopes=fields["scopes"], expires_at=fields["exp"],
+        if fields and fields.get("sub") and fields["client"] == client.client_id:
+            return GrantCode(grant_id=fields["grant"], code=authorization_code, scopes=fields["scopes"], expires_at=fields["exp"],
                                      client_id=fields["client"], code_challenge=fields["challenge"],
                                      redirect_uri=fields["redirect"], redirect_uri_provided_explicitly=fields["explicit"],
-                                     resource=RESOURCE, subject=fields["grant"])
+                                     resource=RESOURCE, subject=fields["sub"])
 
-    def issue(self, client_id, grant, scopes, previous_refresh=None):
+    async def issue(self, client_id, grant, account_id, scopes, previous_refresh=None):
+        with self.connection() as db:
+            row = db.execute("""SELECT feed_key FROM account_grants WHERE id=? AND account_id=? AND client=? AND expires>?""",
+                             (grant, account_id, client_id, int(time.time()))).fetchone()
+        if not row or not await account_feed.active(self.transport, account_id, self.cipher.decrypt(row["feed_key"]).decode()):
+            raise TokenError("invalid_grant", "Sign in to Astra again to authorize this feed.")
+
         now = int(time.time())
-        fields = {"client": client_id, "grant": grant, "scopes": scopes}
+        fields = {"client": client_id, "grant": grant, "sub": account_id, "scopes": scopes}
         access = self.seal("access", **fields, exp=now + ACCESS_SECONDS)
         refresh = self.seal("refresh", **fields, exp=now + GRANT_SECONDS)
         with self.connection() as db:
             # NULL is the pre-exchange state. Only one exchange can advance a code or refresh token.
             expected = digest(previous_refresh) if previous_refresh else None
-            updated = db.execute("""UPDATE grants SET refresh_hash=?, expires=?
+            updated = db.execute("""UPDATE account_grants SET refresh_hash=?, expires=?
                 WHERE id=? AND client=? AND expires>? AND refresh_hash IS ?""",
                 (digest(refresh), now + GRANT_SECONDS, grant, client_id, now, expected)).rowcount
             if not updated and previous_refresh:
                 # A previously issued and authenticated refresh token was replayed.
-                db.execute("DELETE FROM grants WHERE id=? AND client=?", (grant, client_id))
+                db.execute("DELETE FROM account_grants WHERE id=? AND client=?", (grant, client_id))
         if not updated:
             raise TokenError("invalid_grant", "This grant has expired or was already exchanged.")
         return OAuthToken(access_token=access, token_type="Bearer", expires_in=ACCESS_SECONDS,
                           refresh_token=refresh, scope=" ".join(scopes))
 
     async def exchange_authorization_code(self, client, authorization_code):
-        return self.issue(client.client_id, authorization_code.subject, authorization_code.scopes)
+        return await self.issue(client.client_id, authorization_code.grant_id, authorization_code.subject, authorization_code.scopes)
 
     async def load_refresh_token(self, client, refresh_token):
         fields = self.unpack("refresh", refresh_token, GRANT_SECONDS)
-        if fields and fields["client"] == client.client_id:
-            return RefreshToken(token=refresh_token, client_id=client.client_id, scopes=fields["scopes"],
-                                expires_at=fields["exp"], resource=RESOURCE, subject=fields["grant"])
+        if fields and fields.get("sub") and fields["client"] == client.client_id:
+            return GrantRefresh(grant_id=fields["grant"], token=refresh_token, client_id=client.client_id, scopes=fields["scopes"],
+                                expires_at=fields["exp"], resource=RESOURCE, subject=fields["sub"])
 
     async def exchange_refresh_token(self, client, refresh_token, scopes):
         if READ not in scopes:
             raise TokenError("invalid_scope", "The feed:read scope is required.")
-        return self.issue(client.client_id, refresh_token.subject, scopes, refresh_token.token)
+        return await self.issue(client.client_id, refresh_token.grant_id, refresh_token.subject, scopes, refresh_token.token)
 
     def access(self, token):
         fields = self.unpack("access", token, ACCESS_SECONDS)
-        if not fields or READ not in fields["scopes"] or fields["exp"] <= time.time():
+        if not fields or not fields.get("sub") or READ not in fields["scopes"] or fields["exp"] <= time.time():
             return None
         with self.connection() as db:
-            row = db.execute("SELECT feed_key FROM grants WHERE id=? AND client=? AND expires>? AND refresh_hash IS NOT NULL",
-                             (fields["grant"], fields["client"], int(time.time()))).fetchone()
+            row = db.execute("SELECT feed_key FROM account_grants WHERE id=? AND client=? AND account_id=? AND expires>? AND refresh_hash IS NOT NULL",
+                             (fields["grant"], fields["client"], fields["sub"], int(time.time()))).fetchone()
         if row:
             return fields, self.cipher.decrypt(row["feed_key"]).decode()
 
@@ -230,9 +251,12 @@ class Grants:
         result = self.access(token)
         if result:
             fields, _ = result
-            return AccessToken(token=token, client_id=fields["client"], scopes=fields["scopes"],
-                               expires_at=fields["exp"], resource=RESOURCE, subject=fields["grant"])
+            return GrantAccess(grant_id=fields["grant"], token=token, client_id=fields["client"], scopes=fields["scopes"],
+                               expires_at=fields["exp"], resource=RESOURCE, subject=fields["sub"])
 
     async def revoke_token(self, token):
         with self.connection() as db:
-            db.execute("DELETE FROM grants WHERE id=? AND client=?", (token.subject, token.client_id))
+            row = db.execute("DELETE FROM account_grants WHERE id=? AND client=? AND account_id=? RETURNING feed_key",
+                             (token.grant_id, token.client_id, token.subject)).fetchone()
+        if row:
+            await account_feed.account_request(self.transport, "DELETE", "/access", self.cipher.decrypt(row["feed_key"]).decode())

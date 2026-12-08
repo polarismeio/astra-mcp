@@ -6,9 +6,9 @@ Use `search_posts` to find hiring posts already stored in Astra. The server supp
 
 In ChatGPT on the web, open **Plugins → + → Add custom MCP server**. Name it **Astra hiring feed**, enter `https://134.209.211.194/mcp`, and select **OAuth**. If prompted for a client registration method, choose **Client ID Metadata Document (CIMD)** or **Dynamic client registration (DCR)**. Leave manual client credentials blank. [OpenAI setup guide](https://developers.openai.com/api/docs/guides/custom-mcp-server)
 
-On Astra’s authorization page, enter a dedicated read-only key from the Astra admin API keys page and select **Allow feed access**. Install the resulting plugin and ask **“Use Astra to show one qualified hiring post with its original link.”** The listed tool is `search_posts`.
+Open the plugin from ChatGPT and sign in with your existing Astra email and password. Review the account shown and select **Allow feed access**. Each user authorizes separately. Ask **“Use Astra to show one qualified hiring post with its original link.”**
 
-ChatGPT receives OAuth tokens scoped to `feed:read`. Astra retains the underlying feed key encrypted in the connector’s private state directory. Access tokens last one hour. A refresh rotates the refresh token and renews the 30-day grant. Revoking the dedicated key in Astra blocks further reads. [Astra API keys](https://134.209.211.194/admin/api-keys)
+ChatGPT receives tokens scoped to `feed:read`. Searches omit posts the signed-in user has archived. Blocking or deactivating a user immediately revokes their connections. A reactivated user can connect again. Access tokens last one hour and refresh tokens rotate. ChatGPT connections previously approved using a feed key must reconnect once to establish ownership.
 
 If the setup dialog offers manual OAuth settings, use these values.
 
@@ -53,7 +53,7 @@ export ASTRA_FEED_API_KEY
 
 ## Host the custom connector
 
-Install the locked environment in a release directory and point `/opt/astra-mcp/current` at that release. Install [the systemd unit](ops/astra-mcp.service) and start it. The service listens on loopback port 8176 and stores its SQLite database and encryption key in `/var/lib/astra-mcp`. Preserve both across releases and protect backups. The service uses each connection’s own read-only feed key.
+Install the locked environment in a release directory and point `/opt/astra-mcp/current` at that release. Install [the systemd unit](ops/astra-mcp.service) and start it. The service listens on loopback port 8176 and stores its SQLite database and encryption key in `/var/lib/astra-mcp`. Preserve both across releases and protect backups. Account grants use a scoped Astra delegation credential. The OAuth and account databases must both persist across releases.
 
 Copy [the MCP locations](ops/astra-mcp-locations.conf) and [proxy settings](ops/astra-mcp-proxy.conf) into the Astra edge proxy’s mounted configuration directory. Declare `limit_req_zone $binary_remote_addr zone=astra_mcp_registration:1m rate=6r/m;` in the Nginx HTTP context and include `/etc/astra-edge/astra-mcp-locations.conf` inside Astra’s HTTPS server. Validate the generated configuration before reloading Nginx.
 
