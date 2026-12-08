@@ -1,4 +1,4 @@
-"""Read Astra's cached hiring feed over MCP stdio."""
+"""Read Astra's cached hiring feed over MCP."""
 import asyncio
 import os
 from datetime import date
@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 import httpx
 from mcp import types
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field, ValidationError
 
@@ -31,12 +32,13 @@ class Page(BaseModel):
     next_cursor: str | None
 
 
-def create_server(client: httpx.AsyncClient) -> MCPServer:
-    server = MCPServer("astra-mcp", instructions="Search hiring posts already stored in Astra.", log_level="WARNING")
+def create_server(client: httpx.AsyncClient | None = None) -> MCPServer:
+    server = MCPServer("astra-mcp", title="Astra hiring feed", instructions="Search hiring posts already stored in Astra.", log_level="WARNING")
 
-    @server.tool(annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True,
+    @server.tool(title="Search stored hiring posts", annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True,
                                                   destructive_hint=False, open_world_hint=False))
     async def search_posts(
+        ctx: Context,
         qualification: Literal["qualified", "all"] = "qualified",
         role: Role | None = None,
         query: Annotated[str | None, Field(max_length=200, description="Words in post text or an author's name or handle.")] = None,
@@ -63,13 +65,15 @@ def create_server(client: httpx.AsyncClient) -> MCPServer:
             params["cursor"] = cursor
 
         try:
-            response = await client.get(FEED_URL, params=params, follow_redirects=False)
+            # Stdio supplies a local client. HTTP middleware supplies one for this request only.
+            feed = client if client is not None else ctx.request_context.request.state.feed_client
+            response = await feed.get(FEED_URL, params=params, follow_redirects=False)
         except httpx.TimeoutException:
             raise ToolError("The Astra feed request timed out. Try again.") from None
         except httpx.RequestError:
             raise ToolError("Could not connect to the Astra feed.") from None
         if response.status_code in (401, 403):
-            raise ToolError("Astra denied access. Check ASTRA_FEED_API_KEY or issue a new feed key in Astra.")
+            raise ToolError("Astra denied access. Check your connector's feed key or the local ASTRA_FEED_API_KEY.")
         if response.status_code == 422:
             raise ToolError("Astra rejected the filters or cursor. Check the filters or start a new page sequence.")
         if response.status_code != 200:

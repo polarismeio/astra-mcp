@@ -1,10 +1,16 @@
 # Astra MCP
 
-Use `search_posts` in Codex or Claude Code to find hiring posts already stored in Astra. The MCP server runs locally over stdio and calls `GET https://134.209.211.194/api/v1/posts`. Each call reads one page and uses zero X credits.
+Use `search_posts` to find hiring posts already stored in Astra. The server supports local stdio for Codex and Claude Code, and Streamable HTTP for Claude custom web connectors. Searching the stored feed uses zero X credits.
+
+## Claude custom web connector
+
+Once the HTTPS route is deployed, open **Customize → Connectors → Add custom connector** in Claude. Enter **Astra hiring feed** as the name and `https://134.209.211.194/mcp` as the server URL. Select **API key**, choose **Authorization: Bearer**, and paste a read-only key from Astra's API keys page. Claude adds the bearer prefix. If your interface shows **Request headers**, use the same bearer credential there. [Claude custom connector setup](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
+
+Enable the connector in a conversation and ask **“Use Astra to show one qualified hiring post and its original link.”** HTTP 401 indicates the server needs a valid Astra feed key. HTTP 405 from an MCP initialization POST indicates the URL routed the request to a handler that does not accept that method.
 
 ## Install
 
-Clone this private repository with an authorized GitHub account and install the locked Python environment with [uv](https://docs.astral.sh/uv/).
+Clone the repository and install the locked Python environment with [uv](https://docs.astral.sh/uv/).
 
 ```sh
 gh repo clone polarismeio/astra-mcp
@@ -20,6 +26,28 @@ Create a read-only key in [Astra API keys](https://134.209.211.194/admin/api-key
 read -rs -p 'Astra feed key: ' ASTRA_FEED_API_KEY
 printf '\n'
 export ASTRA_FEED_API_KEY
+```
+
+## Host the custom connector
+
+Run the HTTP process behind Astra's HTTPS reverse proxy on the same host. It validates the requesting client's feed key against Astra on every request. It needs no server-wide feed credential.
+
+```sh
+.venv/bin/uvicorn astra_mcp.remote:create_app --factory --host 127.0.0.1 --port 8176 --no-access-log
+```
+
+Add the following location inside Astra's existing TLS server block. Preserve the public host header for the transport's host validation.
+
+```nginx
+location = /mcp {
+    proxy_pass http://127.0.0.1:8176;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_cache off;
+    client_max_body_size 64k;
+}
 ```
 
 ## Connect Codex
