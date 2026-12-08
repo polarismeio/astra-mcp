@@ -129,6 +129,30 @@ class ChatGPTOAuth(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(canonical.headers["access-control-allow-origin"], "*")
         self.assertEqual(self.calls, [])
 
+    async def test_chatgpt_browser_can_use_advertised_client_endpoints(self):
+        metadata = (await self.web.get("/.well-known/oauth-authorization-server/mcp-oauth")).json()
+        origin = "https://chatgpt.com"
+        for field in ("registration_endpoint", "token_endpoint", "revocation_endpoint"):
+            with self.subTest(endpoint=field):
+                url = metadata[field]
+                headers = {"Origin": origin, "Access-Control-Request-Method": "POST",
+                           "Access-Control-Request-Headers": "content-type,mcp-protocol-version"}
+                response = await self.web.options(url, headers=headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["access-control-allow-origin"], origin)
+                self.assertIn("POST", response.headers["access-control-allow-methods"])
+                denied = await self.web.options(url, headers={**headers, "Origin": "https://unrelated.invalid"})
+                self.assertNotIn("access-control-allow-origin", denied.headers)
+                if field == "registration_endpoint":
+                    post = await self.web.post(url, headers={"Origin": origin}, json={
+                        "redirect_uris": [CALLBACK], "token_endpoint_auth_method": "none"})
+                    self.assertEqual(post.status_code, 201)
+                else:
+                    post = await self.web.post(url, headers={"Origin": origin}, data={"client_id": "missing"})
+                    self.assertGreaterEqual(post.status_code, 400)
+                self.assertEqual(post.headers["access-control-allow-origin"], origin)
+        self.assertEqual(self.calls, [])
+
     async def test_discovery_consent_feed_and_rotation(self):
         async with self.app.router.lifespan_context(self.app):
             challenge = await self.web.post("/mcp", json={})
