@@ -1,6 +1,8 @@
 import asyncio
 import unittest
 from contextlib import asynccontextmanager
+from tempfile import TemporaryDirectory
+from pathlib import Path
 
 import httpx
 import httpx2
@@ -32,7 +34,10 @@ class RemoteConnector(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(self.status, json={"posts": [{**POST, "author_username": self.keys[auth]}],
                                                      "next_cursor": None})
 
-        app = create_app(httpx.MockTransport(feed))
+        state = TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        self.state_dir = Path(state.name)
+        app = create_app(httpx.MockTransport(feed), self.state_dir)
         async with app.router.lifespan_context(app), httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url=f"https://{FEED_HOST}",
             headers={"Accept": "application/json, text/event-stream"},

@@ -9,6 +9,7 @@ description = "Read stored Astra hiring posts over MCP stdio or Streamable HTTP.
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "cryptography>=45",
     "httpx>=0.28,<1",
     "mcp>=2.3,<3",
     "pydantic>=2.10,<3",

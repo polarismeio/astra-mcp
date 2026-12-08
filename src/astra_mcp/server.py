@@ -35,7 +35,9 @@ class Page(BaseModel):
 def create_server(client: httpx.AsyncClient | None = None) -> MCPServer:
     server = MCPServer("astra-mcp", title="Astra hiring feed", instructions="Search hiring posts already stored in Astra.", log_level="WARNING")
 
-    @server.tool(title="Search stored hiring posts", annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True,
+    @server.tool(title="Search stored hiring posts",
+                 meta={"securitySchemes": [{"type": "oauth2", "scopes": ["feed:read"]}]} if client is None else None,
+                 annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True,
                                                   destructive_hint=False, open_world_hint=False))
     async def search_posts(
         ctx: Context,
