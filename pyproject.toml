@@ -5,13 +5,16 @@ build-backend = "hatchling.build"
 [project]
 name = "astra-mcp"
 version = "0.1.0"
-description = "Read stored Astra hiring posts from Codex and Claude Code over MCP."
+description = "Read stored Astra hiring posts over MCP stdio or Streamable HTTP."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "cryptography>=45",
     "httpx>=0.28,<1",
     "mcp>=2.3,<3",
     "pydantic>=2.10,<3",
+    "starlette>=1,<2",
+    "uvicorn>=0.54,<1",
 ]
 
 [project.scripts]

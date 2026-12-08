@@ -1,10 +1,24 @@
 # Astra MCP
 
-Use `search_posts` in Codex or Claude Code to find hiring posts already stored in Astra. The MCP server runs locally over stdio and calls `GET https://134.209.211.194/api/v1/posts`. Each call reads one page and uses zero X credits.
+Use `search_posts` to find hiring posts already stored in Astra. The server supports local stdio for Codex and Claude Code, and Streamable HTTP for Claude custom web connectors. Searching the stored feed uses zero X credits.
+
+## Connect ChatGPT
+
+In ChatGPT on the web, open **Plugins → + → Add custom MCP server**. Name it **Astra hiring feed**, enter `https://134.209.211.194/mcp`, and select **OAuth**. If prompted for a client registration method, choose **Client ID Metadata Document (CIMD)** or **Dynamic client registration (DCR)**. Leave manual client credentials blank. [OpenAI setup guide](https://developers.openai.com/api/docs/guides/custom-mcp-server)
+
+On Astra’s authorization page, enter a dedicated read-only key from the Astra admin API keys page and select **Allow feed access**. Install the resulting plugin and ask **“Use Astra to show one qualified hiring post with its original link.”** The listed tool is `search_posts`.
+
+ChatGPT receives OAuth tokens scoped to `feed:read`. Astra retains the underlying feed key encrypted in the connector’s private state directory. Access tokens last one hour. A refresh rotates the refresh token and renews the 30-day grant. Revoking the dedicated key in Astra blocks further reads. [Astra API keys](https://134.209.211.194/admin/api-keys)
+
+## Claude custom web connector
+
+Open **Customize → Connectors → Add custom connector** in Claude. Enter **Astra hiring feed** as the name and `https://134.209.211.194/mcp` as the server URL. Select **API key**, choose **Authorization: Bearer**, and paste a read-only key from Astra's API keys page. Claude adds the bearer prefix. If your interface shows **Request headers**, use the same bearer credential there. [Claude custom connector setup](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
+
+Enable the connector in a conversation and ask **“Use Astra to show one qualified hiring post and its original link.”** HTTP 401 indicates the server needs a valid Astra feed key. HTTP 405 from an MCP initialization POST indicates the URL routed the request to a handler that does not accept that method.
 
 ## Install
 
-Clone this private repository with an authorized GitHub account and install the locked Python environment with [uv](https://docs.astral.sh/uv/).
+Clone the repository and install the locked Python environment with [uv](https://docs.astral.sh/uv/).
 
 ```sh
 gh repo clone polarismeio/astra-mcp
@@ -21,6 +35,14 @@ read -rs -p 'Astra feed key: ' ASTRA_FEED_API_KEY
 printf '\n'
 export ASTRA_FEED_API_KEY
 ```
+
+## Host the custom connector
+
+Install the locked environment in a release directory and point `/opt/astra-mcp/current` at that release. Install [the systemd unit](ops/astra-mcp.service) and start it. The service listens on loopback port 8176 and stores its SQLite database and encryption key in `/var/lib/astra-mcp`. Preserve both across releases and protect backups. The service uses each connection’s own read-only feed key.
+
+Copy [the MCP locations](ops/astra-mcp-locations.conf) and [proxy settings](ops/astra-mcp-proxy.conf) into the Astra edge proxy’s mounted configuration directory. Declare `limit_req_zone $binary_remote_addr zone=astra_mcp_registration:1m rate=6r/m;` in the Nginx HTTP context and include `/etc/astra-edge/astra-mcp-locations.conf` inside Astra’s HTTPS server. Validate the generated configuration before reloading Nginx.
+
+A credential-free POST to `/mcp` should return HTTP 401 with a `WWW-Authenticate` link to `/.well-known/oauth-protected-resource/mcp`. That document identifies the authorization server at `/mcp-oauth`. ChatGPT then registers or identifies its client and starts the browser authorization flow.
 
 ## Connect Codex
 
@@ -71,4 +93,4 @@ Each result includes the cached text, author handle, publication time, original 
 uv run --locked python -m unittest discover -s tests -v
 ```
 
-The tests use an offline feed fixture and launch the installed command through an MCP stdio client.
+The tests exercise stdio, Streamable HTTP, OAuth discovery, browser consent, token rotation and revocation against an offline feed fixture.

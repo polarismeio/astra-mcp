@@ -1,0 +1,24 @@
+[Unit]
+Description=Astra read-only MCP and OAuth service
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=astra-mcp
+StateDirectoryMode=0700
+UMask=0077
+Environment=ASTRA_MCP_STATE_DIR=/var/lib/astra-mcp
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/opt/astra-mcp/current
+ExecStart=/opt/astra-mcp/current/.venv/bin/python -m uvicorn astra_mcp.remote:create_app --factory --host 127.0.0.1 --port 8176 --no-access-log --no-proxy-headers
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
