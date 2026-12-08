@@ -10,9 +10,10 @@ from mcp.server.auth.provider import construct_redirect_uri
 from mcp.server.auth.routes import build_metadata, cors_middleware, create_protected_resource_routes
 from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
 from pydantic import AnyHttpUrl
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from starlette.routing import Route
+from starlette.routing import Route, request_response
 
 from . import account_feed
 from .oauth import digest, ISSUER, ORIGIN, READ, RESOURCE, SCOPES, Grants
@@ -109,6 +110,11 @@ def routes(grants: Grants, transport):
             await grants.revoke_token(grant)
         return Response(status_code=200, headers={"Cache-Control": "no-store"})
 
+    def client_post(path, handler):
+        endpoint = CORSMiddleware(request_response(handler), allow_origins=["https://chatgpt.com"],
+                                  allow_methods=["POST"], allow_headers=["MCP-Protocol-Version"])
+        return Route(path, endpoint, methods=["POST", "OPTIONS"])
+
     resource_route, = create_protected_resource_routes(AnyHttpUrl(RESOURCE), [AnyHttpUrl(ISSUER)], [READ], "Astra hiring feed")
     methods = ["GET", "HEAD", "OPTIONS"]
     public_discovery = cors_middleware(discovery, methods)
@@ -119,8 +125,8 @@ def routes(grants: Grants, transport):
         Route("/.well-known/oauth-authorization-server/mcp-oauth", public_discovery, methods=methods),
         Route("/mcp-oauth/.well-known/oauth-authorization-server", public_discovery, methods=methods),
         Route("/mcp-oauth/authorize", authorize, methods=["GET", "POST"]),
-        Route("/mcp-oauth/register", RegistrationHandler(grants, clients).handle, methods=["POST"]),
-        Route("/mcp-oauth/token", token, methods=["POST"]),
-        Route("/mcp-oauth/revoke", revoke, methods=["POST"]),
+        client_post("/mcp-oauth/register", RegistrationHandler(grants, clients).handle),
+        client_post("/mcp-oauth/token", token),
+        client_post("/mcp-oauth/revoke", revoke),
         Route("/mcp-oauth/consent", consent, methods=["GET", "POST"]),
     ]
