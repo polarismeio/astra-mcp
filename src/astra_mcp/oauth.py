@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 import time
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -29,6 +30,7 @@ READ = "feed:read"
 SCOPES = [READ, "offline_access"]
 CHATGPT_CLIENT = "https://chatgpt.com/oauth/client.json"
 CHATGPT_REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect"
+CHATGPT_CONNECTION_CLIENT = re.compile(r"https://chatgpt\.com/oauth/([A-Za-z0-9_-]{1,180})/client\.json")
 CALLBACK = re.compile(r"https://chatgpt\.com/(?:connector_platform_oauth_redirect|connector/oauth/[A-Za-z0-9_-]{1,180})")
 FEED_KEY = re.compile(r"astra_feed_[A-Za-z0-9_-]{43}")
 ACCESS_SECONDS = 3600
@@ -58,9 +60,8 @@ class Grants:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.cipher = open_cipher(directory)
         self.database = directory / "oauth.sqlite"
-        self.client_lock = asyncio.Lock()
-        self.chatgpt_client = None
-        self.next_metadata_check = 0.0
+        self.metadata_slots = asyncio.Semaphore(4)
+        self.client_cache: OrderedDict[str, tuple[float, OAuthClientInformationFull | None]] = OrderedDict()
         with self.connection() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, metadata BLOB NOT NULL);
@@ -102,37 +103,51 @@ class Grants:
 
     async def get_client(self, client_id):
         if client_id == CHATGPT_CLIENT:
-            return await self.published_chatgpt_client()
+            return await self.published_chatgpt_client(CHATGPT_CLIENT, CHATGPT_REDIRECT)
+        connection = CHATGPT_CONNECTION_CLIENT.fullmatch(client_id)
+        if connection:
+            callback_id = connection[1]
+            return await self.published_chatgpt_client(
+                f"https://chatgpt.com/oauth/{callback_id}/client.json",
+                f"https://chatgpt.com/connector/oauth/{callback_id}",
+            )
         with self.connection() as db:
             row = db.execute("SELECT metadata FROM clients WHERE id=?", (client_id,)).fetchone()
         if row:
             return OAuthClientInformationFull.model_validate_json(self.cipher.decrypt(row["metadata"]))
 
-    async def published_chatgpt_client(self):
-        # Resolve only OpenAI's configured client. No request or registration can supply a URL to fetch.
-        async with self.client_lock:
-            if time.monotonic() < self.next_metadata_check:
-                return self.chatgpt_client
-            self.chatgpt_client = None
-            self.next_metadata_check = time.monotonic() + 30
+    async def published_chatgpt_client(self, document_url, callback):
+        cached = self.client_cache.get(document_url)
+        if cached and time.monotonic() < cached[0]:
+            self.client_cache.move_to_end(document_url)
+            return cached[1]
+        if self.metadata_slots.locked():
+            return None
+        async with self.metadata_slots:
+            # Both URLs come from the fixed ChatGPT host and the same validated callback ID.
+            # Each client may redirect only to the exact callback verified in its own document.
+            client = None
             try:
                 async with httpx.AsyncClient(timeout=5, trust_env=False, follow_redirects=False) as http:
-                    response = await http.get(CHATGPT_CLIENT)
+                    response = await http.get(document_url)
                     response.raise_for_status()
                     metadata = response.json()
             except (httpx.HTTPError, ValueError):
-                return None
-            if (not isinstance(metadata, dict) or metadata.get("client_id") != CHATGPT_CLIENT
-                    or CHATGPT_REDIRECT not in metadata.get("redirect_uris", [])
-                    or "none" not in metadata.get("token_endpoint_auth_methods_supported", [])):
-                return None
-            self.chatgpt_client = OAuthClientInformationFull(
-                client_id=CHATGPT_CLIENT, redirect_uris=[CHATGPT_REDIRECT], client_name="ChatGPT",
-                token_endpoint_auth_method="none", scope=" ".join(SCOPES),
-                response_types=["code"], grant_types=["authorization_code", "refresh_token"],
-            )
-            self.next_metadata_check = time.monotonic() + 600
-            return self.chatgpt_client
+                metadata = None
+            if isinstance(metadata, dict) and metadata.get("client_id") == document_url:
+                redirects = metadata.get("redirect_uris")
+                methods = metadata.get("token_endpoint_auth_methods_supported", [metadata.get("token_endpoint_auth_method")])
+                if isinstance(redirects, list) and callback in redirects and isinstance(methods, list) and "none" in methods:
+                    client = OAuthClientInformationFull(
+                        client_id=document_url, redirect_uris=[callback], client_name="ChatGPT",
+                        token_endpoint_auth_method="none", scope=" ".join(SCOPES),
+                        response_types=["code"], grant_types=["authorization_code", "refresh_token"],
+                    )
+            self.client_cache[document_url] = (time.monotonic() + (600 if client else 30), client)
+            self.client_cache.move_to_end(document_url)
+            if len(self.client_cache) > 128:
+                self.client_cache.popitem(last=False)
+            return client
 
     async def authorize(self, client, params: AuthorizationParams):
         if params.resource not in (None, RESOURCE):

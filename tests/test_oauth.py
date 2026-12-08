@@ -160,29 +160,62 @@ class ChatGPTOAuth(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [])
 
     async def test_published_chatgpt_client_and_revocation(self):
-        self.params["client_id"] = CHATGPT_CLIENT
-        document = httpx.Response(200, request=httpx.Request("GET", CHATGPT_CLIENT), json={
-            "client_id": CHATGPT_CLIENT, "redirect_uris": [CALLBACK],
+        await self.check_published_client(CHATGPT_CLIENT, CALLBACK)
+
+    async def test_connection_specific_client_and_revocation(self):
+        await self.check_published_client("https://chatgpt.com/oauth/sample-Ab_7/client.json",
+                                          "https://chatgpt.com/connector/oauth/sample-Ab_7")
+
+    async def check_published_client(self, client_id, redirect):
+        self.params.update(client_id=client_id, redirect_uri=redirect)
+        document = httpx.Response(200, request=httpx.Request("GET", client_id), json={
+            "client_id": client_id, "redirect_uris": [redirect],
             "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
         })
         original_get = httpx.AsyncClient.get
 
         async def get(client, url, **kwargs):
-            if url == CHATGPT_CLIENT:
+            if url == client_id:
                 return document
             return await original_get(client, url, **kwargs)
 
         with patch.object(httpx.AsyncClient, "get", get):
             csrf = await self.consent_form()
         callback = await self.consent(csrf)
+        self.assertEqual(callback.headers["location"].split("?")[0], redirect)
         code = parse_qs(urlsplit(callback.headers["location"]).query)["code"][0]
-        data = {**self.exchange, "code": code, "client_id": CHATGPT_CLIENT}
+        data = {**self.exchange, "code": code, "client_id": client_id, "redirect_uri": redirect}
         del data["client_secret"]
         exchanged = await self.web.post("/mcp-oauth/token", data=data)
         self.assertEqual(exchanged.status_code, 200, exchanged.text)
         refresh = exchanged.json()["refresh_token"]
-        revoked = await self.web.post("/mcp-oauth/revoke", data={"client_id": CHATGPT_CLIENT, "token": refresh})
+        revoked = await self.web.post("/mcp-oauth/revoke", data={"client_id": client_id, "token": refresh})
         self.assertEqual(revoked.status_code, 200)
-        retry = await self.web.post("/mcp-oauth/token", data={"client_id": CHATGPT_CLIENT,
+        retry = await self.web.post("/mcp-oauth/token", data={"client_id": client_id,
                                     "refresh_token": refresh, "grant_type": "refresh_token"})
         self.assertEqual(retry.json()["error"], "invalid_grant")
+
+    async def test_clients_are_bound_to_their_own_published_callbacks(self):
+        original_get = httpx.AsyncClient.get
+        lookups = []
+        first = "https://chatgpt.com/oauth/example-A/client.json"
+        second = "https://chatgpt.com/oauth/example-B/client.json"
+        callback_a = "https://chatgpt.com/connector/oauth/example-A"
+        callback_b = "https://chatgpt.com/connector/oauth/example-B"
+
+        async def get(client, url, **kwargs):
+            if url in (first, second):
+                lookups.append(url)
+                # The second document incorrectly lists the first client's callback.
+                return httpx.Response(200, request=httpx.Request("GET", url), json={
+                    "client_id": url, "redirect_uris": [callback_a], "token_endpoint_auth_method": "none",
+                })
+            return await original_get(client, url, **kwargs)
+
+        with patch.object(httpx.AsyncClient, "get", get):
+            for client_id, redirect, status in ((first, callback_a, 302), (first, callback_b, 400),
+                                                (second, callback_b, 400), (first, callback_a, 302)):
+                response = await self.web.get("/mcp-oauth/authorize",
+                                              params={**self.params, "client_id": client_id, "redirect_uri": redirect})
+                self.assertEqual(response.status_code, status)
+        self.assertEqual(lookups, [first, second])

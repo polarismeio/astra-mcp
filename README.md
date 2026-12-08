@@ -19,8 +19,11 @@ If the setup dialog offers manual OAuth settings, use these values.
 | Authorization URL | `https://134.209.211.194/mcp-oauth/authorize` |
 | Token URL | `https://134.209.211.194/mcp-oauth/token` |
 | Scope | `feed:read` |
-| ChatGPT published client ID (CIMD) | `https://chatgpt.com/oauth/client.json` |
+| ChatGPT published client ID (CIMD) | Use the client metadata URL for the callback shown in ChatGPT. |
+| Token endpoint authentication (CIMD) | `none` (public client with PKCE) |
 | Client secret (CIMD) | Leave blank |
+
+For a callback of `https://chatgpt.com/connector/oauth/<callback_id>`, the published client ID is `https://chatgpt.com/oauth/<callback_id>/client.json`. Copy the ID exactly, including capitalization. For the shared `https://chatgpt.com/connector_platform_oauth_redirect` callback, use `https://chatgpt.com/oauth/client.json`. Astra checks the exact callback against the matching public client document. [OpenAI callback documentation](https://developers.openai.com/plugins/build/auth)
 
 ## Claude custom web connector
 
