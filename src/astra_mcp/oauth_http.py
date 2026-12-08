@@ -7,7 +7,7 @@ from mcp.server.auth.handlers.register import RegistrationHandler
 from mcp.server.auth.handlers.token import TokenHandler
 from mcp.server.auth.middleware.client_auth import AuthenticationError, ClientAuthenticator
 from mcp.server.auth.provider import construct_redirect_uri
-from mcp.server.auth.routes import build_metadata, create_protected_resource_routes
+from mcp.server.auth.routes import build_metadata, cors_middleware, create_protected_resource_routes
 from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
 from pydantic import AnyHttpUrl
 from starlette.requests import Request
@@ -118,11 +118,15 @@ This connection can keep reading until you revoke its feed key.</p>
             await grants.revoke_token(grant)
         return Response(status_code=200, headers={"Cache-Control": "no-store"})
 
-    resources = create_protected_resource_routes(AnyHttpUrl(RESOURCE), [AnyHttpUrl(ISSUER)], [READ], "Astra hiring feed")
+    resource_route, = create_protected_resource_routes(AnyHttpUrl(RESOURCE), [AnyHttpUrl(ISSUER)], [READ], "Astra hiring feed")
+    methods = ["GET", "HEAD", "OPTIONS"]
+    public_discovery = cors_middleware(discovery, methods)
     return [
-        *resources,
-        Route("/.well-known/oauth-authorization-server/mcp-oauth", discovery),
-        Route("/mcp-oauth/.well-known/oauth-authorization-server", discovery),
+        resource_route,
+        Route("/.well-known/oauth-protected-resource", resource_route.endpoint, methods=methods),
+        Route("/.well-known/oauth-authorization-server", public_discovery, methods=methods),
+        Route("/.well-known/oauth-authorization-server/mcp-oauth", public_discovery, methods=methods),
+        Route("/mcp-oauth/.well-known/oauth-authorization-server", public_discovery, methods=methods),
         Route("/mcp-oauth/authorize", authorize, methods=["GET", "POST"]),
         Route("/mcp-oauth/register", RegistrationHandler(grants, clients).handle, methods=["POST"]),
         Route("/mcp-oauth/token", token, methods=["POST"]),
